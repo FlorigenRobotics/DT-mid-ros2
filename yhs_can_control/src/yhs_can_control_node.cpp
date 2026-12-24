@@ -8,6 +8,28 @@ namespace yhs
 	{
 
 		READ_PARAM(std::string, "can_name", (if_name_), "can0");
+		rcl_interfaces::msg::ParameterDescriptor fixed_parameter;
+		fixed_parameter.read_only = true;
+		publish_odom_tf_ = node_->declare_parameter<bool>("publish_odom_tf", false, fixed_parameter);
+		odom_frame_id_ = node_->declare_parameter<std::string>("odom_frame_id", "odom", fixed_parameter);
+		base_frame_id_ = node_->declare_parameter<std::string>("base_frame_id", "base_link", fixed_parameter);
+		if (publish_odom_tf_) {
+			odom_tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(node_);
+		}
+		command_source_ = node_->declare_parameter<std::string>("command_source", "ctrl_cmd", fixed_parameter);
+		command_timeout_ = node_->declare_parameter<double>("command_timeout", 0.5, fixed_parameter);
+		cmd_vel_limits_.linear = node_->declare_parameter<double>("cmd_vel_max_linear", 0.2, fixed_parameter);
+		cmd_vel_limits_.angular_rad = node_->declare_parameter<double>("cmd_vel_max_angular", 1.0, fixed_parameter);
+		command_config_valid_ = (command_source_ == "ctrl_cmd" || command_source_ == "cmd_vel") &&
+			std::isfinite(command_timeout_) && command_timeout_ > 0.0 &&
+			std::isfinite(cmd_vel_limits_.linear) && cmd_vel_limits_.linear > 0.0 &&
+			cmd_vel_limits_.linear <= 32.766 &&
+			std::isfinite(cmd_vel_limits_.angular_rad) && cmd_vel_limits_.angular_rad > 0.0 &&
+			cmd_vel_limits_.angular_rad <= 327.66 / command::kDegreesPerRadian;
+		current_ctrl_cmd_ = command::parked();
+		if (!command_config_valid_) {
+			RCLCPP_ERROR(node_->get_logger(), "Invalid command_source, timeout or cmd_vel limits");
+		}
 
 		node_->declare_parameter<std::vector<int64_t>>("ultrasonic_number", std::vector<int64_t>{});
 		node_->declare_parameter<bool>("io_cmd.enable", true);
@@ -41,10 +63,13 @@ namespace yhs
 				1,
 				std::bind(&CanControl::io_cmd_callback, this, std::placeholders::_1));
 
-		ctrl_cmd_subscriber_ = node_->create_subscription<yhs_can_interfaces::msg::CtrlCmd>(
-				"ctrl_cmd",
-				1,
-				std::bind(&CanControl::ctrl_cmd_callback, this, std::placeholders::_1));
+		if (command_source_ == "cmd_vel") {
+			cmd_vel_subscriber_ = node_->create_subscription<geometry_msgs::msg::Twist>(
+					"cmd_vel", 1, std::bind(&CanControl::cmd_vel_callback, this, std::placeholders::_1));
+		} else {
+			ctrl_cmd_subscriber_ = node_->create_subscription<yhs_can_interfaces::msg::CtrlCmd>(
+					"ctrl_cmd", 1, std::bind(&CanControl::ctrl_cmd_callback, this, std::placeholders::_1));
+		}
 
 		front_free_ctrl_cmd_subscriber_ = node_->create_subscription<yhs_can_interfaces::msg::FrontFreeCtrlCmd>(
 				"front_free_ctrl_cmd",
@@ -72,6 +97,12 @@ namespace yhs
 		static int loop_count = 0;
 		std::lock_guard<std::mutex> lock(cmd_mutex_);
 
+		if (command_received_ && command::expired(std::chrono::steady_clock::now(),
+				last_command_time_, command_timeout_)) {
+			current_ctrl_cmd_ = command::stopped();
+			command_received_ = false;
+			RCLCPP_WARN(node_->get_logger(), "Motion command timed out; sending zero velocity");
+		}
 		send_ctrl_cmd();
 
 		if (loop_count % 2 == 0) {
@@ -120,10 +151,35 @@ namespace yhs
 		write(can_socket_, &send_frame, sizeof(send_frame));
 	}
 
+	void CanControl::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
+	{
+		std::lock_guard<std::mutex> lock(cmd_mutex_);
+		yhs_can_interfaces::msg::CtrlCmd cmd;
+		if (!command::convert_twist(msg->linear.x, msg->angular.z, cmd_vel_limits_, cmd)) {
+			current_ctrl_cmd_ = command::stopped();
+			command_received_ = false;
+			RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+				"Invalid cmd_vel; sending zero velocity");
+			return;
+		}
+		current_ctrl_cmd_ = cmd;
+		last_command_time_ = std::chrono::steady_clock::now();
+		command_received_ = true;
+	}
+
 	void CanControl::ctrl_cmd_callback(const yhs_can_interfaces::msg::CtrlCmd::SharedPtr ctrl_cmd_msg)
 	{
 		std::lock_guard<std::mutex> lock(cmd_mutex_);
+		if (!command::validate_ctrl(*ctrl_cmd_msg)) {
+			current_ctrl_cmd_ = command::stopped();
+			command_received_ = false;
+			RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+				"Invalid ctrl_cmd; sending zero velocity");
+			return;
+		}
 		current_ctrl_cmd_ = *ctrl_cmd_msg;
+		last_command_time_ = std::chrono::steady_clock::now();
+		command_received_ = true;
 	}
 
 	void CanControl::send_ctrl_cmd()
@@ -152,11 +208,21 @@ namespace yhs
 		send_frame.can_id = 0x18C4D1D0 | CAN_EFF_FLAG;
 		send_frame.can_dlc = 8;
 		memcpy(send_frame.data, sendData_u_ctrl_, 8);
-		write(can_socket_, &send_frame, sizeof(send_frame));
+		if (send(can_socket_, &send_frame, sizeof(send_frame), MSG_DONTWAIT) != sizeof(send_frame)) {
+			current_ctrl_cmd_ = command::stopped();
+			command_received_ = false;
+			RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+				"Failed to send motion CAN frame: %s", std::strerror(errno));
+		}
 	}
 
 	void CanControl::front_free_ctrl_cmd_callback(const yhs_can_interfaces::msg::FrontFreeCtrlCmd::SharedPtr front_free_cmd_msg)
 	{
+		if (command_source_ == "cmd_vel") {
+			RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+				"Free-wheel command ignored while command_source is cmd_vel");
+			return;
+		}
 		std::lock_guard<std::mutex> lock(cmd_mutex_);
 		unsigned short vel_l = static_cast<unsigned short>(static_cast<short>(front_free_cmd_msg->front_free_ctrl_cmd_velocity_l * 1000.0f));
 		unsigned short vel_r = static_cast<unsigned short>(static_cast<short>(front_free_cmd_msg->front_free_ctrl_cmd_velocity_r * 1000.0f));
@@ -183,6 +249,11 @@ namespace yhs
 
 	void CanControl::rear_free_ctrl_cmd_callback(const yhs_can_interfaces::msg::RearFreeCtrlCmd::SharedPtr rear_free_cmd_msg)
 	{
+		if (command_source_ == "cmd_vel") {
+			RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+				"Free-wheel command ignored while command_source is cmd_vel");
+			return;
+		}
 		std::lock_guard<std::mutex> lock(cmd_mutex_);
 		unsigned short vel_l = static_cast<unsigned short>(static_cast<short>(rear_free_cmd_msg->rear_free_ctrl_cmd_velocity_l * 1000.0f));
 		unsigned short vel_r = static_cast<unsigned short>(static_cast<short>(rear_free_cmd_msg->rear_free_ctrl_cmd_velocity_r * 1000.0f));
@@ -251,7 +322,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				switch (recv_frame.can_id & CAN_EFF_MASK)
 				{
 				//
-				case 0x18C4D1EF | CAN_EFF_FLAG:
+				case 0x18C4D1EF:
 				{
 					yhs_can_interfaces::msg::CtrlFb msg;
 					msg.ctrl_fb_gear = 0x0f & recv_frame.data[0];
@@ -278,7 +349,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4D6EF | CAN_EFF_FLAG:
+				case 0x18C4D6EF:
 				{
 					yhs_can_interfaces::msg::LfWheelFb msg;
 
@@ -297,7 +368,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4D7EF | CAN_EFF_FLAG:
+				case 0x18C4D7EF:
 				{
 					yhs_can_interfaces::msg::LrWheelFb msg;
 
@@ -316,7 +387,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4D8EF | CAN_EFF_FLAG:
+				case 0x18C4D8EF:
 				{
 					yhs_can_interfaces::msg::RrWheelFb msg;
 
@@ -335,7 +406,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4D9EF | CAN_EFF_FLAG:
+				case 0x18C4D9EF:
 				{
 					yhs_can_interfaces::msg::RfWheelFb msg;
 
@@ -354,7 +425,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4DAEF | CAN_EFF_FLAG:
+				case 0x18C4DAEF:
 				{
 					yhs_can_interfaces::msg::IoFb msg;
 
@@ -422,7 +493,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4E1EF | CAN_EFF_FLAG:
+				case 0x18C4E1EF:
 				{
 					yhs_can_interfaces::msg::BmsInfoFb msg;
 
@@ -442,7 +513,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 					break;
 				}
 
-          		case 0x18C4DEEF | CAN_EFF_FLAG:
+          		case 0x18C4DEEF:
           		{
             		yhs_can_interfaces::msg::OdoFb msg;
             		msg.odo_fb_accumulative_mileage = static_cast<float>(static_cast<int>(recv_frame.data[3] << 24 | recv_frame.data[2] << 16 | recv_frame.data[1] << 8 | recv_frame.data[0])) / 1000;
@@ -456,7 +527,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
           		}
 				
 				//
-				case 0x18C4E2EF | CAN_EFF_FLAG:
+				case 0x18C4E2EF:
 				{
 					yhs_can_interfaces::msg::BmsFlagInfoFb msg;
 
@@ -497,7 +568,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 				}
 
 				//
-				case 0x18C4EAEF | CAN_EFF_FLAG:
+				case 0x18C4EAEF:
 				{
 					yhs_can_interfaces::msg::VehDiagFb msg;
 					msg.veh_fb_fault_level = 0x0f & recv_frame.data[0];
@@ -537,7 +608,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 
 					// ultrasonic预留
 					static unsigned short ultra_data[8] = {0};
-				case 0x18C4E8EF | CAN_EFF_FLAG:
+				case 0x18C4E8EF:
 				{
 					ultra_data[0] = (unsigned short)((recv_frame.data[1] & 0x0f) << 8 | recv_frame.data[0]);
 					ultra_data[1] = (unsigned short)(recv_frame.data[2] << 4 | ((recv_frame.data[1] & 0xf0) >> 4));
@@ -547,7 +618,7 @@ whether the can line is connected correctly, and whether the chassis is powered 
 					break;
 				}
 
-				case 0x18C4E9EF | CAN_EFF_FLAG:
+				case 0x18C4E9EF:
 				{
 					ultra_data[4] = (unsigned short)((recv_frame.data[1] & 0x0f) << 8 | recv_frame.data[0]);
 					ultra_data[5] = (unsigned short)(recv_frame.data[2] << 4 | ((recv_frame.data[1] & 0xf0) >> 4));
@@ -595,8 +666,8 @@ whether the can line is connected correctly, and whether the chassis is powered 
 
 		nav_msgs::msg::Odometry odom_msg;
 		odom_msg.header.stamp = current_time;
-		odom_msg.header.frame_id = "odom";
-		odom_msg.child_frame_id = "base_link";
+		odom_msg.header.frame_id = odom_frame_id_;
+		odom_msg.child_frame_id = base_frame_id_;
 
 		geometry_msgs::msg::PoseWithCovariance pose_cov;
 		pose_cov.pose.position.x = x_;
@@ -620,6 +691,16 @@ whether the can line is connected correctly, and whether the chassis is powered 
 		odom_msg.twist = twist_cov;
 
 		odom_pub_->publish(odom_msg);
+		if (odom_tf_broadcaster_) {
+			geometry_msgs::msg::TransformStamped transform;
+			transform.header = odom_msg.header;
+			transform.child_frame_id = odom_msg.child_frame_id;
+			transform.transform.translation.x = odom_msg.pose.pose.position.x;
+			transform.transform.translation.y = odom_msg.pose.pose.position.y;
+			transform.transform.translation.z = odom_msg.pose.pose.position.z;
+			transform.transform.rotation = odom_msg.pose.pose.orientation;
+			odom_tf_broadcaster_->sendTransform(transform);
+		}
 
 		last_time_ = current_time;
 	}
@@ -630,6 +711,11 @@ whether the can line is connected correctly, and whether the chassis is powered 
 
 	bool CanControl::run()
 	{
+		if (!command_config_valid_) {
+			return false;
+		}
+		RCLCPP_INFO(node_->get_logger(), "Motion command source: %s, timeout: %.3f s",
+			command_source_.c_str(), command_timeout_);
 		can_socket_ = socket(PF_CAN, SOCK_RAW, CAN_RAW);
 		if (can_socket_ < 0)
 		{
@@ -665,6 +751,11 @@ whether the can line is connected correctly, and whether the chassis is powered 
 	{
 		if (can_socket_ >= 0)
 		{
+			{
+				std::lock_guard<std::mutex> lock(cmd_mutex_);
+				current_ctrl_cmd_ = command::stopped();
+				send_ctrl_cmd();
+			}
 			close(can_socket_);
 			can_socket_ = -1;
 		}

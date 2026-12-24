@@ -1,6 +1,14 @@
 yhs_can_control_node:
   ros__parameters:
     can_name: "can0"
+    # Enable only when no other node publishes odom_frame_id -> base_frame_id.
+    publish_odom_tf: false
+    odom_frame_id: "odom"
+    base_frame_id: "base_link"
+    # Motion input is selected with launch argument command_source (ctrl_cmd or cmd_vel).
+    command_timeout: 0.5       # seconds; steady-clock watchdog for either source
+    cmd_vel_max_linear: 1.5   # m/s; Nav2 planner setting, not a hardware rating
+    cmd_vel_max_angular: 1.0  # rad/s; Nav2 planner setting, not a hardware rating
     ultrasonic_number: [0,1, 2, 3, 4, 5, 6, 7] # 如果有超声波，安装的位置可能不同，打印“ultrasonic”话题，根据实际数据改变序号，空格隔开，
                                                # 前右到右前默认[0~7]，逆时针，单位为毫米 
     

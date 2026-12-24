@@ -13,7 +13,10 @@ set(include_directories
 find_package(ament_cmake REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(nav2_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -31,7 +34,10 @@ ament_target_dependencies(
   "tf2_ros"
   "std_msgs"
   "rclcpp"
+  "rcl_interfaces"
   "nav2_msgs"
+  "nav_msgs"
+  "tf2"
   "tf2_msgs"
   "sensor_msgs"
   "geometry_msgs"
@@ -45,6 +51,12 @@ install(DIRECTORY launch params
     DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  add_executable(command_safety_test test/command_safety_test.cpp)
+  target_include_directories(command_safety_test PRIVATE include)
+  target_compile_features(command_safety_test PRIVATE cxx_std_17)
+  ament_target_dependencies(command_safety_test yhs_can_interfaces)
+  add_test(NAME command_safety_test COMMAND command_safety_test)
+
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files
