@@ -1,3 +1,5 @@
+> **Florigen 배포판(`florigen` 브랜치):** `/cmd_vel` 입력과 안전 정지를 더한 버전입니다. 달라진 점과 쓰는 법은 [README_KO.md](README_KO.md)를 보세요. 아래는 제조사 설명서입니다.
+
 ### English | [中文](README(中文).md)
 
 # DT-mid-ros2

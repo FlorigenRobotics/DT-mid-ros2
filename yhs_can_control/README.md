@@ -29,8 +29,9 @@ manual matches the message fields; the repository's general README describes
 a different set of control fields and gear values. Other Twist components
 are unused.
 
-The default symmetric limits are 0.2 m/s and 1.0 rad/s, based on this
-workspace's Nav2 planner settings, not measured hardware capabilities. Review
+With the supplied `params/cfg.yaml` the symmetric limits are 1.5 m/s and 1.0 rad/s
+(0.2 m/s and 1.0 rad/s when the node runs without that file). They are planner
+settings, not measured hardware capabilities. Review
 and set `cmd_vel_max_linear` and `cmd_vel_max_angular` in `params/cfg.yaml`
 for the actual chassis before use. Commands are clamped. These parameters,
 `command_timeout`, and `command_source` are read-only after node startup.
@@ -53,7 +54,7 @@ motion-input watchdog.
 Build only this package in the normal workspace, then source the new install:
 
 ```sh
-cd ~/dk_ws
+cd ~/ros2_ws
 source install/setup.bash
 colcon build --packages-select yhs_can_control
 source install/setup.bash
